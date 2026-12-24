@@ -67,7 +67,8 @@ def llm(system, user, json_mode):
             err = f"HTTP {e.code}: {msg}"
         except (urllib.error.URLError, TimeoutError, KeyError, IndexError, RuntimeError) as e:
             err = repr(e)
-        time.sleep(5 * 2 ** attempt)
+        if attempt < 3:
+            time.sleep(5 * 2 ** attempt)
     raise RuntimeError(f"OpenRouter failed after retries: {err}")
 
 
@@ -79,7 +80,7 @@ def parse_json(text):
 # ---------- feed ----------
 def read_mail(path):
     with open(path, encoding="utf-8") as f:
-        text = f.read()
+        text = f.read(MAX_MAIL_CHARS + 1)
     head = {}
     for k, v in HEADER.findall(text[:3000]):
         head.setdefault(k, v.strip())   # first match only: quoted replies repeat From:/To:
@@ -109,9 +110,10 @@ def analyse_batch(mails):
     user = "\n\n".join(f"===== MAIL {m['no']} =====\n{m['text']}" for m in mails)
     out = parse_json(llm(prompt("mail.md"), user, json_mode=True))
     res = {}
+    requested = {m["no"] for m in mails}
     for a in out.get("mails", []):
         no = str(a.get("no", "")).strip().zfill(4)
-        if any(m["no"] == no for m in mails):
+        if no in requested:
             res[no] = a
     return res
 
@@ -126,13 +128,13 @@ def process_day(day, force):
     files = sorted(glob.glob(os.path.join(FEED, day, "mails", "*.txt")))
     path = os.path.join(REPORTS, day + ".json")
     rep = {"day": day, "mails": {}, "digest": ""}
-    if os.path.exists(path) and not force:
+    if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             rep = json.load(f)
-    new = [m for m in map(read_mail, files) if m["no"] not in rep["mails"]]
+    new = [m for m in map(read_mail, files) if force or m["no"] not in rep["mails"]]
     if not new and rep["digest"]:
         return 0, 0
-    failed = 0
+    analysed = failed = 0
     for b in batches(new):
         try:
             res = analyse_batch(b)
@@ -144,12 +146,19 @@ def process_day(day, force):
             if m["no"] not in res:
                 failed += 1     # model skipped it; retried next run
                 continue
+            analysed += 1
             meta = {k: m[k] for k in ("no", "date", "dir", "from", "to", "subject")}
             rep["mails"][m["no"]] = {**meta, **res[m["no"]], "no": m["no"]}
+    if not analysed and rep["digest"]:
+        # Preserve the last usable report on an unsuccessful forced refresh.
+        return 0, failed
     if rep["mails"]:
-        rep["model"] = MODEL
+        if analysed:
+            rep["model"] = MODEL
         try:
             rep["digest"] = digest(day, rep)
+            if not rep["digest"]:
+                raise ValueError("Empty daily digest")
         except Exception as e:
             print(f"  {day}: digest failed: {e}")
             rep["digest"] = ""      # empty digest -> retried next run
@@ -158,7 +167,7 @@ def process_day(day, force):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(rep, f, ensure_ascii=False, indent=1)
     write_day_md(rep)
-    return len(new) - failed, failed
+    return analysed, failed
 
 
 # ---------- markdown ----------
@@ -240,7 +249,7 @@ def main():
     write_dashboard()
     print(f"model {MODEL} · {cost['calls']} calls · {cost['tokens']} tokens · ${cost['usd']:.4f}")
     if total_fail:
-        sys.exit(f"{total_fail} mails failed - they will be retried on the next run")
+        sys.exit(f"{total_fail} analysis tasks failed - retry unsuccessful forced refreshes with --force")
 
 
 if __name__ == "__main__":
